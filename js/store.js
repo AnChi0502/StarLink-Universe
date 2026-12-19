@@ -1,8 +1,10 @@
 import {FRAME_STYLES,BADGE_STYLES,BACKGROUND_THEMES,migrateRoom,OBJECT_CATALOG} from './room.js';
 import {seed} from './data.js';
-const KEY='starlink-universe-prototype-v1';
-const STORAGE_ERROR='瀏覽器空間不足或停用本機儲存，請先匯出備份或減少照片。';
+import {validateMessageBoard} from './message-board.js';
+import {UNIVERSE_KEY as KEY,BOARD_PREFIX,boardKeys,isImageReference,isInlineImage,universeImageFields,boardImageFields,loadImages,persistImages} from './images.js';
+const STORAGE_ERROR='請檢查瀏覽器可用空間或儲存設定。';
 let readBlocked=false;
+let lastRaw=null;
 // Upgrade legacy planet-owned collections in memory without resetting the stored source.
 function migrate(input){
  if(!input||!Array.isArray(input.planets)||!Array.isArray(input.items))throw Error('備份格式不正確。');
@@ -17,18 +19,19 @@ function migrate(input){
  for(const i of s.items)if(i.amount===undefined&&typeof i.price==='number'&&Number.isFinite(i.price)&&i.price>=0)i.amount=i.price;
  return s;
 }
-export function validate(s,{restore=false}={}) {
+export function validate(s,{restore=false,portable=false}={}) {
  s=migrate(s);
+ const isImage=portable?value=>value===''||isInlineImage(value):isImageReference;
  if(!Array.isArray(s.works)||s.works.length>1000)throw Error('作品資料格式不正確。');
  if(s.customTypes!==undefined&&(!Array.isArray(s.customTypes)||s.customTypes.length>1000||s.customTypes.some(t=>typeof t!=='string'||!t.trim()||t.length>60)))throw Error('自訂類型格式不正確。');
- if(s.profile!==undefined){const p=s.profile;if(!p||typeof p!=='object'||!['nickname','universeName','bio','favoriteCharacters','avatar'].every(k=>typeof p[k]==='string')||!p.nickname.trim()||p.nickname.length>40||!p.universeName.trim()||p.universeName.length>60||p.bio.length>500||p.favoriteCharacters.length>200||p.avatar.length>450000||(p.avatar&&!/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(p.avatar))||!Array.isArray(p.interests)||p.interests.length>20||p.interests.some(t=>typeof t!=='string'||!t.trim()||t.length>32))throw Error('個人檔案格式不正確。');}
+ if(s.profile!==undefined){const p=s.profile;if(!p||typeof p!=='object'||!['nickname','universeName','bio','favoriteCharacters'].every(k=>typeof p[k]==='string')||!p.nickname.trim()||p.nickname.length>40||!p.universeName.trim()||p.universeName.length>60||p.bio.length>500||p.favoriteCharacters.length>200||!isImage(p.avatar)||!Array.isArray(p.interests)||p.interests.length>20||p.interests.some(t=>typeof t!=='string'||!t.trim()||t.length>32))throw Error('個人檔案格式不正確。');}
  const works=new Map();
  for(const w of s.works){if(!w||typeof w.id!=='string'||!w.id||works.has(w.id)||typeof w.name!=='string'||!w.name.trim()||w.name.length>60)throw Error('作品資料格式不正確。');works.set(w.id,w.name.trim().toLocaleLowerCase());}
 
   if (!s || s.version!==1 || !Array.isArray(s.planets) || !Array.isArray(s.items) || s.planets.length>100 || s.items.length>500) throw Error('備份格式不正確或超出數量限制。');
   const assets=new Set();
  if(s.assets.length>500)throw Error('圖片素材數量超出限制。');
- for(const a of s.assets){if(!a||typeof a.id!=='string'||assets.has(a.id)||typeof a.src!=='string'||a.src.length>450000||!/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(a.src)||!Number.isFinite(a.width)||!Number.isFinite(a.height)||a.width<=0||a.height<=0)throw Error('圖片素材格式不正確。');assets.add(a.id);}
+ for(const a of s.assets){if(!a||typeof a.id!=='string'||assets.has(a.id)||!a.src||!isImage(a.src)||!Number.isFinite(a.width)||!Number.isFinite(a.height)||a.width<=0||a.height<=0)throw Error('圖片素材格式不正確。');assets.add(a.id);}
  const ids=new Set(),planetWorks=new Set();
   for(const p of s.planets) {
     if(!p || typeof p.id!=='string' || ids.has(p.id) || !works.has(p.workId) || typeof p.name!=='string' || !p.name.trim() || p.name.length>60 || !/^#[0-9a-f]{6}$/i.test(p.color) || !['arch','minimal','wood'].includes(p.style) || typeof p.description!=='string' || p.description.length>1000 || typeof p.subtitle!=='string' || p.subtitle.length>100) throw Error('星球資料格式不正確。');
@@ -62,7 +65,7 @@ export function validate(s,{restore=false}={}) {
 
   const itemIds=new Set();
   for(const i of s.items) {
-    if(!i || typeof i.id!=='string' || itemIds.has(i.id) || !works.has(i.workId) || typeof i.name!=='string' || !i.name.trim() || i.name.length>60 || typeof i.type!=='string' || i.type.length>60 || typeof i.photo!=='string' || i.photo.length>450000 || (i.photo && !/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(i.photo)) || !['date','note'].every(k=>typeof i[k]==='string') || i.note.length>1000 || (i.date && !/^\d{4}-\d{2}-\d{2}$/.test(i.date))) throw Error('收藏資料格式不正確。');
+    if(!i || typeof i.id!=='string' || itemIds.has(i.id) || !works.has(i.workId) || typeof i.name!=='string' || !i.name.trim() || i.name.length>60 || typeof i.type!=='string' || i.type.length>60 || !isImage(i.photo) || !['date','note'].every(k=>typeof i[k]==='string') || i.note.length>1000 || (i.date && !/^\d{4}-\d{2}-\d{2}$/.test(i.date))) throw Error('收藏資料格式不正確。');
     if(i.publicStory!==undefined&&(typeof i.publicStory!=='string'||i.publicStory.length>1000))throw Error('公開收藏故事格式不正確。');
     if(i.tags!==undefined&&(!Array.isArray(i.tags)||i.tags.length>20||i.tags.some(t=>typeof t!=='string'||!t.trim()||t.length>32)))throw Error('收藏標籤格式不正確。');
     if(i.amount!==undefined&&i.amount!==null&&(!Number.isFinite(i.amount)||i.amount<0||i.amount>999999999))throw Error('購入金額格式不正確。');
@@ -87,29 +90,46 @@ export async function loadDisplayUniverse(){
  const url=new URL('../data/display-universe.json',import.meta.url);
  const response=await fetch(url,{cache:'no-cache'});
  if(!response.ok)throw Error('無法載入展示宇宙。');
- return validate(await response.json(),{restore:true});
+ return validate(await response.json(),{restore:true,portable:true});
 }
-function readStoredUniverse(){
- const raw=localStorage.getItem(KEY);
- return raw===null?null:validate(JSON.parse(raw));
+
+function legacyBoards(){
+ const boards=[];
+ for(const key of boardKeys()){
+  const raw=localStorage.getItem(key);
+  try{
+   const board=validateMessageBoard(JSON.parse(raw));
+   if(boardImageFields(board).some(([profile,field])=>isInlineImage(profile[field])))boards.push({key,raw,board});
+  }catch{}
+ }
+ return boards;
 }
 export async function read() {
- let display,warning;
+ let data,warning;
  try{
-  const existing=readStoredUniverse();
-  if(existing)return {data:existing};
-  try{display=await loadDisplayUniverse();}
-  catch{warning='無法載入展示宇宙，已開啟空白宇宙。';}
-  // The default is fetched asynchronously. Check again before initializing local data.
-  const current=readStoredUniverse();
-  if(current)return {data:current};
-  if(!display)return {data:seed(),warning};
-  try{return {data:write(display)};}
-  catch{return {data:display,warning:'展示宇宙已開啟，但無法儲存至瀏覽器。請檢查可用空間或儲存設定。'};}
+  lastRaw=localStorage.getItem(KEY);
+  if(lastRaw===null){
+   try{data=await loadDisplayUniverse();}
+   catch{warning='無法載入展示宇宙，已開啟空白宇宙。';}
+   lastRaw=localStorage.getItem(KEY);
+  }
+  if(lastRaw!==null)data=validate(JSON.parse(lastRaw));
+  data??=seed();
+  await loadImages(universeImageFields(data));
  }catch{
   readBlocked=true;
   return {data:seed(),warning:'無法讀取本機資料，已開啟空白宇宙。原始儲存資料未覆寫，請檢查瀏覽器儲存設定或匯入有效備份。'};
  }
+ try{
+  const boards=legacyBoards(),fields=universeImageFields(data);
+  const migrateUniverse=(lastRaw===null&&!warning)||fields.some(([record,key])=>isInlineImage(record[key]));
+  if(migrateUniverse||boards.length){
+   data=await write(data,{boards,saveUniverse:migrateUniverse});
+  }else await persistImages([],()=>{});
+ }catch{
+  warning='圖片儲存或遷移尚未完成，原有資料已保留。'+STORAGE_ERROR;
+ }
+ return {data,warning};
 }
 function storeChanges(entries){
  let changes;
@@ -134,31 +154,30 @@ function storeChanges(entries){
   throw Error('匯入失敗，原有資料已保留。'+STORAGE_ERROR);
  }
 }
-export function write(data,{restore=false,socialEntries=[]}={}) {
-  if(readBlocked&&!restore)throw Error('原始資料讀取失敗，為避免覆寫已暫停儲存。請先檢查瀏覽器資料或匯入有效備份。');
-  const validated=validate(data,{restore});
-  const raw=JSON.stringify(validated);
-  if(raw.length>3800000) throw Error('本機儲存空間接近上限，請減少照片或先匯出備份。');
-  if(restore&&socialEntries.length)storeChanges([[KEY,raw],...socialEntries]);
-  else try{localStorage.setItem(KEY,raw);}catch{throw Error('儲存失敗，'+STORAGE_ERROR);}
-  readBlocked=false;
-  return validated;
-}
-export async function compressPhoto(file) {
-  if(!['image/jpeg','image/png','image/webp'].includes(file.type)) throw Error('請選擇 JPG、PNG 或 WebP 圖片。');
-  if(file.size>12*1024*1024) throw Error('原始照片請小於 12 MB。');
-  const url=URL.createObjectURL(file);
-  try {
-    const img=new Image(); img.src=url; await img.decode();
-    const {naturalWidth:width,naturalHeight:height}=img;
-    let scale=Math.min(1,960/Math.max(width,height)),result='';
-    const canvas=document.createElement('canvas');
-    for(let attempt=0;attempt<5;attempt++){
-     canvas.width=Math.max(1,Math.round(width*scale));canvas.height=Math.max(1,Math.round(height*scale));
-     const ctx=canvas.getContext('2d');ctx.clearRect(0,0,canvas.width,canvas.height);ctx.drawImage(img,0,0,canvas.width,canvas.height);
-     result=canvas.toDataURL('image/webp',.82);if(result.length<=450000)break;scale*=.75;
-    }
-    if(result.length>450000)throw Error('圖片壓縮後仍過大，請選擇較小的檔案。');
-    return {src:result,width:canvas.width,height:canvas.height};
-  } finally { URL.revokeObjectURL(url); }
+export async function write(data,{restore=false,socialEntries=[],boards=[],saveUniverse=true,replaceBoards=false}={}) {
+ if(readBlocked&&!restore)throw Error('原始資料讀取失敗，為避免覆寫已暫停儲存。請先檢查瀏覽器資料或匯入有效備份。');
+ const validated=validate(data,{restore});
+ const boardWrites=[...boards],otherEntries=[];
+ for(const [key,raw] of socialEntries){
+  if(key.startsWith(BOARD_PREFIX)&&raw!==null)boardWrites.push({key,board:validateMessageBoard(JSON.parse(raw))});
+  else otherEntries.push([key,raw]);
+ }
+ const fields=[...(saveUniverse?universeImageFields(validated):[]),...boardWrites.flatMap(({board})=>boardImageFields(board))];
+ await persistImages(fields,()=>{
+  if((!restore&&localStorage.getItem(KEY)!==lastRaw)||boards.some(({key,raw})=>localStorage.getItem(key)!==raw)){
+   throw Error('本機資料已在其他分頁更新，請重新載入後再試。');
+  }
+  const raw=saveUniverse?JSON.stringify(validated):lastRaw;
+  const values=new Map(replaceBoards?boardKeys().map(key=>[key,null]):[]);
+  for(const [key,value] of otherEntries)values.set(key,value);
+  for(const {key,board} of boardWrites)values.set(key,JSON.stringify(board));
+  if(saveUniverse)values.set(KEY,raw);
+  const entries=[...values];
+  if(entries.length===1){
+   try{localStorage.setItem(...entries[0]);}catch{throw Error('儲存失敗，'+STORAGE_ERROR);}
+  }else storeChanges(entries);
+  lastRaw=raw;
+ });
+ readBlocked=false;
+ return validated;
 }

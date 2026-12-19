@@ -10,7 +10,8 @@ import {isPicture,roomBackground,posterEditorMarkup,bindPosterEditor,roomSetting
 import {collectionPage,collectionTypes,workName} from './collection.js';
 import {universeScene,roomScene,scenePanel} from './scenes.js';
 import {COLORS,TYPES} from './data.js';
-import {read,write,loadDisplayUniverse,compressPhoto} from './store.js';
+import {read,write,loadDisplayUniverse} from './store.js';
+import {compressPhoto,discardDraft,imageSource,pruneImageCache} from './images.js';
 import {SEARCH_KEY,createBackup,parseBackup,restoreBackup,resetPersonalUniverse} from './backup.js';
 hydrateIcons();
 const initial=await read(); let state=initial.data;
@@ -19,18 +20,30 @@ const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 const uid=()=>crypto.randomUUID();
 let submitEditor, timer,roomResizeObserver,roomEntryTimer,lastRoomRoute;
 const roomUndo=new Map();
+let saveQueue=Promise.resolve();
+function queueSave(task){
+ const result=saveQueue.then(task);
+ saveQueue=result.catch(()=>{});
+ return result;
+}
+function cleanImageCache(){
+ pruneImageCache(state,[...roomUndo.values()].flatMap(history=>history.flatMap(snapshot=>snapshot.assets)));
+}
 function toast(message){const feedback=document.querySelector('#backup-dialog[open] [data-feedback]')||app.querySelector('.scene-panel[open] .scene-feedback');if(feedback)feedback.textContent=message;const el=document.querySelector('#toast');el.textContent=message;el.classList.add('visible');clearTimeout(timer);timer=setTimeout(()=>el.classList.remove('visible'),4500);}
-function commit(change,message,{roomId,undo=false}={}){
+async function commit(change,message,{roomId,undo=false}={}){
  if(isVisitPath(location.hash))return false;
- try{
-  const previous=state,next=structuredClone(state);
-  change(next);
-  const used=referencedAssetIds(next.planets),previouslyUsed=referencedAssetIds(previous.planets);
-  next.assets=next.assets.filter(asset=>used.has(asset.id)||!previouslyUsed.has(asset.id));
-  state=write(next);
-  updateRoomHistory(previous,roomId,undo);
-  render();if(message)toast(message);return true;
- }catch(e){if(editor.open)document.querySelector('#form-error').textContent=e.message;else toast(e.message);return false;}
+ return queueSave(async ()=>{
+  try{
+   const previous=state,next=structuredClone(state);
+   if(change(next)===false)return false;
+   const used=referencedAssetIds(next.planets),previouslyUsed=referencedAssetIds(previous.planets);
+   next.assets=next.assets.filter(asset=>used.has(asset.id)||!previouslyUsed.has(asset.id));
+   state=await write(next);
+   updateRoomHistory(previous,roomId,undo);
+   cleanImageCache();
+   render();if(message)toast(message);return true;
+  }catch(e){if(editor.open)document.querySelector('#form-error').textContent=e.message;else toast(e.message);return false;}
+ });
 }
 function updateRoomHistory(previous,roomId,undo){
  for(const id of new Set([...roomUndo.keys(),...(roomId?[roomId]:[])])){
@@ -171,22 +184,24 @@ function editProfile(){
  openEditor(`<h2>編輯個人檔案</h2><div class="profile-avatar-editor"><span class="profile-editor-avatar" id="avatar-preview">${avatarMarkup(p)}</span><div><label class="button secondary" for="avatar-file">更換頭像</label><input type="file" id="avatar-file" accept="image/jpeg,image/png,image/webp" hidden><button class="text-button" type="button" id="remove-avatar">使用預設頭像</button><small>圖片上限 12 MB，儲存前會縮小尺寸。</small><span id="avatar-status" role="status"></span></div></div><label>暱稱 <span>必填</span><input name="nickname" required maxlength="40" value="${esc(p.nickname)}" placeholder="輸入暱稱"></label><label>宇宙名稱 <span>必填</span><input name="universeName" required maxlength="60" value="${esc(p.universeName)}" placeholder="輸入宇宙名稱"></label><label>自我介紹<textarea name="bio" maxlength="500" rows="3" placeholder="簡單介紹自己">${esc(p.bio)}</textarea></label>${tagEditorMarkup('興趣標籤')}<label>推角資訊 <span>選填</span><textarea name="favoriteCharacters" maxlength="200" rows="2" placeholder="喜歡的角色或其他補充">${esc(p.favoriteCharacters)}</textarea></label>`,async fd=>{
   const nickname=fd.get('nickname').trim(),universeName=fd.get('universeName').trim();if(!nickname||!universeName)throw Error('請輸入暱稱與宇宙名稱。');
   await pending;if(!active)return;const interests=tags.value();
-  if(commit(s=>s.profile={...p,avatar,nickname,universeName,bio:fd.get('bio').trim(),interests,favoriteCharacters:fd.get('favoriteCharacters').trim()},'個人檔案已儲存。'))editor.close();
+  if(await commit(s=>s.profile={...p,avatar,nickname,universeName,bio:fd.get('bio').trim(),interests,favoriteCharacters:fd.get('favoriteCharacters').trim()},'個人檔案已儲存。'))editor.close();
  });
- tags=bindTagEditor(form,p.interests);editor.addEventListener('close',()=>{active=false;},{once:true});
+ tags=bindTagEditor(form,p.interests);editor.addEventListener('close',()=>{active=false;discardDraft(avatar);},{once:true});
  const fileInput=form.querySelector('#avatar-file'),status=form.querySelector('#avatar-status'),paint=()=>{form.querySelector('#avatar-preview').innerHTML=avatarMarkup({...p,avatar});};
- fileInput.onchange=()=>{const file=fileInput.files[0];if(!file)return;const id=++token;status.textContent='正在處理圖片…';document.querySelector('#form-error').textContent='';pending=compressPhoto(file).then(result=>{if(!active||id!==token)return;avatar=result.src;paint();status.textContent='頭像已載入，儲存後生效。';}).catch(error=>{if(!active||id!==token)return;status.textContent='';document.querySelector('#form-error').textContent=error.message;throw error;});pending.catch(()=>{});};
- form.querySelector('#remove-avatar').onclick=()=>{token++;pending=Promise.resolve();avatar='';fileInput.value='';status.textContent='';document.querySelector('#form-error').textContent='';paint();};
+ fileInput.onchange=()=>{const file=fileInput.files[0];if(!file)return;const id=++token;status.textContent='正在處理圖片…';document.querySelector('#form-error').textContent='';pending=compressPhoto(file).then(result=>{if(!active||id!==token){discardDraft(result.src);return;}discardDraft(avatar);avatar=result.src;paint();status.textContent='頭像已載入，儲存後生效。';}).catch(error=>{if(!active||id!==token)return;status.textContent='';document.querySelector('#form-error').textContent=error.message;throw error;});pending.catch(()=>{});};
+ form.querySelector('#remove-avatar').onclick=()=>{token++;pending=Promise.resolve();discardDraft(avatar);avatar='';fileInput.value='';status.textContent='';document.querySelector('#form-error').textContent='';paint();};
 }
 function closePanel(){const previous=ui.panel;ui.panel=null;render();if(previous!=='collection')app.querySelector(inLibrary()?'#collection-search':previous==='info'?'[data-action="info"]':'.space-object[data-action="open-cabinet"]')?.focus();}
 function saveRoom(p,change,message){
- return commit(s=>{const target=s.planets.find(x=>x.id===p.id);target.room=roomSettings(target);change(target.room);},message,{roomId:p.id});
+ return commit(s=>{const target=s.planets.find(x=>x.id===p.id);target.room=roomSettings(target);return change(target.room);},message,{roomId:p.id});
 }
 function undoRoomChange(){
- const p=current(),snapshot=roomUndo.get(p?.id)?.at(-1);
- if(!snapshot||ui.roomMode!=='arrange'||isVisitPath(location.hash))return false;
+ const p=current();
+ if(!roomUndo.has(p?.id)||ui.roomMode!=='arrange'||isVisitPath(location.hash))return false;
  displayUpload++;
  return commit(s=>{
+  const snapshot=roomUndo.get(p.id)?.at(-1);
+  if(!snapshot)return false;
   const target=s.planets.find(planet=>planet.id===p.id);
   target.room.objects=structuredClone(snapshot.objects);
   const items=new Set(planetItems(target,s).map(i=>i.id));
@@ -215,32 +230,37 @@ function selectObject(id){
  app.querySelectorAll('[data-object-id]').forEach(el=>el.classList.toggle('selected',el.dataset.objectId===id));
  const panel=app.querySelector('.room-editor');if(panel){panel.innerHTML=roomEditorContent(p,planetItems(p),ui);hydrateIcons(panel);restoreRoomEditor();}
 }
-function finishTransform(planetId,id,values){
+async function finishTransform(planetId,id,values){
  const p=current();if(!p||p.id!==planetId||visitRoute(location.hash)||ui.roomMode!=='arrange')return;
- const source=p.room.objects.find(o=>o.id===id);if(!source)return;
- const bounded=constrainObject({...source,...values}),keys=['x','y','scale','rotation'];
- if(keys.every(key=>bounded[key]===source[key]))return;
- if(!saveRoom(p,room=>{const target=room.objects.find(o=>o.id===id);for(const key of keys)target[key]=bounded[key];}))render();
+ if(!await saveRoom(p,room=>{
+  const target=room.objects.find(o=>o.id===id);
+  if(!target)return false;
+  const changes=typeof values==='function'?values(target):values;
+  const bounded=constrainObject({...target,...changes}),keys=['x','y','scale','rotation'];
+  if(keys.every(key=>bounded[key]===target[key]))return false;
+  for(const key of keys)target[key]=bounded[key];
+ }))render();
 }
-function addSpaceObject(kind,values={}){
+async function addSpaceObject(kind,values={}){
  const p=current();if(!p||visitRoute(location.hash)||ui.roomMode!=='arrange'||!Object.hasOwn(OBJECT_CATALOG,kind))return;
  if(p.room.objects.length>=200){toast('每個空間最多放置 200 個物件。');return;}
  const id=uid(),previous=ui.selectedObject,mode=ui.inspectorMode;
  ui.selectedObject=id;ui.inspectorMode='object';
- if(!saveRoom(p,room=>{
+ if(!await saveRoom(p,room=>{
+  if(room.objects.length>=200)throw Error('每個空間最多放置 200 個物件。');
   const sorted=[...room.objects].sort((a,b)=>a.z-b.z);sorted.forEach((o,n)=>o.z=n);
   room.objects.push(findObjectPosition(makeObject(kind,{id,z:sorted.length,...values}),room.objects));
- },'物件已加入。')){ui.selectedObject=previous;ui.inspectorMode=mode;}
+ },'物件已加入。')&&ui.selectedObject===id){ui.selectedObject=previous;ui.inspectorMode=mode;}
 }
-function selectedChange(change,message){const p=current();if(!p||visitRoute(location.hash)||ui.roomMode!=='arrange')return;saveRoom(p,room=>{const o=room.objects.find(o=>o.id===ui.selectedObject);if(o){Object.assign(o,constrainObject(o));change(o,room);Object.assign(o,constrainObject(o));}},message);}
+function selectedChange(change,message){const p=current(),id=ui.selectedObject;if(!p||visitRoute(location.hash)||ui.roomMode!=='arrange')return;saveRoom(p,room=>{const o=room.objects.find(o=>o.id===id);if(o){Object.assign(o,constrainObject(o));change(o,room);Object.assign(o,constrainObject(o));}},message);}
 const backgroundKeys=['backgroundTheme','background','wall','floor','wallStyle','floorStyle'];
 function removeSelectedObject(){
  const p=current(),id=ui.selectedObject,mode=ui.inspectorMode;
  if(!p||isVisitPath(location.hash)||ui.roomMode!=='arrange'||!p.room.objects.some(o=>o.id===id))return false;
  ui.selectedObject=null;ui.inspectorMode=null;
- if(!saveRoom(p,r=>r.objects=r.objects.filter(o=>o.id!==id),'物件已移除。')){
-  ui.selectedObject=id;ui.inspectorMode=mode;
- }
+ saveRoom(p,r=>r.objects=r.objects.filter(o=>o.id!==id),'物件已移除。').then(saved=>{
+  if(!saved&&current()?.id===p.id&&!ui.selectedObject){ui.selectedObject=id;ui.inspectorMode=mode;}
+ });
  return true;
 }
 function editSpaceBackground(){
@@ -299,7 +319,7 @@ function activeCabinet(){return current()?.room.objects.find(o=>o.kind==='cabine
 function editCabinet(){
  const p=current(),c=activeCabinet();if(!p||!c||ui.roomMode!=='arrange')return;
  openEditor(`<h2>展示櫃設定</h2><label>展示主題<input name="displayTitle" maxlength="60" value="${esc(c.displayTitle)}"></label><label>簡短介紹<textarea name="displayDescription" maxlength="300">${esc(c.displayDescription)}</textarea></label><label>櫃子顏色<input type="color" name="color" value="${cabinetColor(c)}"></label>`,async fd=>{
-  if(saveRoom(p,r=>{const o=r.objects.find(o=>o.id===c.id);o.displayTitle=fd.get('displayTitle').trim();o.displayDescription=fd.get('displayDescription').trim();if(fd.get('color')!==cabinetColor(c))o.color=fd.get('color');}))editor.close();
+  if(await saveRoom(p,r=>{const o=r.objects.find(o=>o.id===c.id);o.displayTitle=fd.get('displayTitle').trim();o.displayDescription=fd.get('displayDescription').trim();if(fd.get('color')!==cabinetColor(c))o.color=fd.get('color');}))editor.close();
  });
 }
 function editCabinetSlot(n){
@@ -308,7 +328,7 @@ function editCabinetSlot(n){
  openEditor(`<h2>布置展示欄位 ${n+1}</h2><label>收藏<select name="itemId"><option value="">空位</option>${planetItems(p).map(i=>`<option value="${esc(i.id)}" ${c.slots[n]===i.id?'selected':''}>${esc(i.name)}</option>`).join('')}</select></label><label>徽章文字<input name="label" maxlength="8" value="${esc(c.slotLabels[n])}" aria-describedby="slot-label-count"><small id="slot-label-count" aria-live="polite"></small></label><fieldset class="badge-choices"><legend>紀念徽章樣式</legend>${BADGE_STYLES.map(([id,label])=>`<label class="badge-choice"><input type="radio" name="badgeStyle" value="${id}" ${style===id?'checked':''}>${badgeMarkup(label,id)}</label>`).join('')}</fieldset><div class="badge-preview" aria-label="徽章預覽"></div>`,async fd=>{
   const itemId=fd.get('itemId')||null,label=itemId?fd.get('label'):'',sameItem=itemId===c.slots[n];
   if(label.length>8&&(!sameItem||label!==c.slotLabels[n]))throw Error('展示標語最多 8 字。');
-  if(saveRoom(p,r=>{
+  if(await saveRoom(p,r=>{
    const o=r.objects.find(o=>o.id===c.id);
    o.slots[n]=itemId;
    o.slotLabels[n]=sameItem&&label===c.slotLabels[n]?label:label.trim();
@@ -336,7 +356,7 @@ function editDisplay(){
  openEditor(`<label>綁定單件收藏<select name="boundItem"><option value="">使用圖片</option>${items.map(i=>`<option value="${esc(i.id)}" ${o.itemId===i.id?'selected':''}>${esc(i.name)}</option>`).join('')}</select></label><label>收藏顯示<select name="boundView"><option value="photo" ${o.view==='photo'?'selected':''}>實物照片</option><option value="icon" ${o.view==='icon'?'selected':''}>插畫圖示</option></select></label>${posterEditorMarkup(draft)}`,async fd=>{
   await binding.ready();if(!binding.active())return;
   const itemId=fd.get('boundItem')||undefined;
-  if(commit(data=>{
+  if(await commit(data=>{
    const target=data.planets.find(x=>x.id===p.id)?.room.objects.find(x=>x.id===o.id);
    if(!target)throw Error('找不到要更新的展示物件。');
    const assetId=itemId?undefined:draft.image?addAsset(data,draft.image):draft.assetId;
@@ -357,15 +377,18 @@ function editDisplay(){
 async function uploadSpaceImage(file,targetId){
  const p=current();if(!p||!file||!targetId||visitRoute(location.hash)||ui.roomMode!=='arrange')return;
  const upload=++displayUpload;
+ let image;
  try{
-  const image=await compressPhoto(file);
+  image=await compressPhoto(file);
   if(upload!==displayUpload||current()?.id!==p.id||visitRoute(location.hash)||ui.roomMode!=='arrange')return;
-  commit(s=>{
+  await commit(s=>{
+   if(upload!==displayUpload||current()?.id!==p.id||ui.roomMode!=='arrange')return false;
    const o=s.planets.find(x=>x.id===p.id).room.objects.find(o=>o.id===targetId&&isPicture(o));
    if(!o)throw Error('找不到要更新的圖片展示。');
    setDisplayContent(o,{assetId:addAsset(s,image)});o.fit='contain';delete o.crop;
   },'圖片已更新。',{roomId:p.id});
  }catch(error){if(upload===displayUpload)toast(error.message);}
+ finally{discardDraft(image?.src);}
 }
 function openEditor(content,handler,deletion=null){
  if(isVisitPath(location.hash))return;
@@ -378,8 +401,8 @@ function openEditor(content,handler,deletion=null){
 }
 function planetEditor(id){
  const p=state.planets.find(p=>p.id===id);
- const onDeletePlanet=p?()=>confirmDelete('刪除星球？','會移除星球、房間及展示設定，相關收藏會保留。',()=>{
-  if(commit(s=>{s.planets=s.planets.filter(x=>x.id!==id);},'星球已刪除，收藏已保留。')){editor.close();location.hash='';}
+ const onDeletePlanet=p?()=>confirmDelete('刪除星球？','會移除星球、房間及展示設定，相關收藏會保留。',async ()=>{
+  if(await commit(s=>{s.planets=s.planets.filter(x=>x.id!==id);},'星球已刪除，收藏已保留。')){editor.close();location.hash='';}
  }):null;
  openEditor(`<h2>${p?'編輯星球':'新增星球'}</h2><label>作品 <span>必填</span><input name="workName" list="work-names" required maxlength="60" value="${esc(p?workName(state,p.workId):'')}" placeholder="選擇或輸入作品名稱">${workOptions()}</label><p class="form-intro">星球會關聯此作品的所有收藏。</p><details><summary>星球介紹（選填）</summary><label>簡介<input name="subtitle" maxlength="100" value="${esc(p?.subtitle)}" placeholder="輸入簡介"></label><label>說明<textarea name="description" maxlength="1000" rows="3" placeholder="輸入說明">${esc(p?.description)}</textarea></label></details><label>星球造型<select name="shape">${PLANET_SHAPES.map(([id,label])=>`<option value="${id}" ${id===(p?.shape||'ring')?'selected':''}>${label}</option>`).join('')}</select></label>${!p?'<label>初始空間<select name="roomTemplate"><option value="basic">基礎房間</option><option value="blank">空白空間</option></select></label>':''}<fieldset><legend>主題色</legend><div class="color-choices">${[...new Set([...COLORS,...(p?[p.color]:[])])].map((c,n)=>`<label style="--swatch:${c}"><input type="radio" name="color" value="${c}" ${c===(p?.color||COLORS[0])?'checked':''}><span aria-label="配色 ${n+1}"></span></label>`).join('')}</div></fieldset>`,async fd=>{
   const name=fd.get('workName').trim();if(!name)throw Error('請輸入作品名稱。');
@@ -387,7 +410,7 @@ function planetEditor(id){
   if(state.planets.some(x=>matchingWorks.has(x.workId)&&x.id!==id))throw Error('這個作品已經有星球。');
   if(!p&&state.planets.length>=100)throw Error('目前最多支援 100 顆星球。');
   const targetId=p?.id||uid();
-  if(commit(s=>{
+  if(await commit(s=>{
    const work=matchingWorks.has(p?.workId)?s.works.find(w=>w.id===p.workId):findOrCreateWork(s,name);
    const values={name:work.name,workId:work.id,subtitle:fd.get('subtitle').trim(),description:fd.get('description').trim(),color:fd.get('color'),shape:fd.get('shape')};
    if(p){
@@ -409,15 +432,15 @@ function rememberCollectionType(data,type){
 function itemEditor(id){
  const item=state.items.find(i=>i.id===id),workId=item?.workId||current()?.workId||ui.filters.work||'',work=state.works.find(w=>w.id===workId);
  let photo=item?.photo||'',pending=Promise.resolve(),active=true,uploadId=0,tagEditor;
- const deletion=item?{label:'刪除收藏',action:()=>confirmDelete('刪除收藏？','這件收藏也會從所有展示位置移除，此操作無法復原。',()=>{
-  if(commit(s=>{rememberCollectionType(s,item.type);s.items=s.items.filter(x=>x.id!==id);s.planets.forEach(p=>pruneItemObjects(p,itemId=>itemId===id));},'收藏已刪除。'))editor.close();
+ const deletion=item?{label:'刪除收藏',action:()=>confirmDelete('刪除收藏？','這件收藏也會從所有展示位置移除，此操作無法復原。',async ()=>{
+  if(await commit(s=>{rememberCollectionType(s,item.type);s.items=s.items.filter(x=>x.id!==id);s.planets.forEach(p=>pruneItemObjects(p,itemId=>itemId===id));},'收藏已刪除。'))editor.close();
  })}:null;
- openEditor(`<h2>${item?'編輯收藏':'新增收藏'}</h2><label>收藏名稱 <span>必填</span><input name="name" required maxlength="60" value="${esc(item?.name)}" placeholder="輸入收藏名稱"></label><div class="form-row"><label>作品 <span>必填</span><input name="workName" list="work-names" required maxlength="60" value="${esc(work?.name)}" placeholder="選擇或輸入作品名稱">${workOptions()}</label><label>類型 <span>選填</span><input name="type" list="collection-types" maxlength="60" value="${esc(item?.type)}" placeholder="選擇或輸入類型"><datalist id="collection-types">${collectionTypes(state).map(t=>`<option value="${esc(t)}"></option>`).join('')}</datalist></label></div><div class="item-photo-field"><label class="item-photo-upload" for="item-photo-file"><span id="item-photo-preview">${photo?`<img src="${esc(photo)}" alt="收藏照片預覽">`:'<span><span data-icon="plus"></span>新增照片</span>'}</span><span class="photo-upload-caption">${photo?'更換照片':'選擇照片'}</span></label><input id="item-photo-file" type="file" accept="image/jpeg,image/png,image/webp" hidden><div><small>JPG、PNG、WebP，原檔上限 12 MB，儲存前會壓縮。</small><button type="button" id="remove-item-photo" class="text-button" ${photo?'':'hidden'}>移除照片</button><span id="photo-upload-status" role="status"></span></div></div>${tagEditorMarkup()}<label>公開收藏故事 <span>選填，造訪者可見</span><textarea name="publicStory" maxlength="1000" rows="2" placeholder="分享這件收藏的故事">${esc(item?.publicStory)}</textarea></label><details class="item-secondary"><summary>其他資訊（選填）</summary><div class="form-row"><label>購入金額（NT$）<input name="amount" type="number" min="0" max="999999999" step="0.01" value="${esc(item?.amount)}" placeholder="輸入金額"></label><label>收藏日期<input type="date" name="date" value="${esc(item?.date)}"></label></div><label>私人備註<textarea name="note" rows="3" maxlength="1000" placeholder="輸入備註">${esc(item?.note)}</textarea></label></details>`,async fd=>{
+ openEditor(`<h2>${item?'編輯收藏':'新增收藏'}</h2><label>收藏名稱 <span>必填</span><input name="name" required maxlength="60" value="${esc(item?.name)}" placeholder="輸入收藏名稱"></label><div class="form-row"><label>作品 <span>必填</span><input name="workName" list="work-names" required maxlength="60" value="${esc(work?.name)}" placeholder="選擇或輸入作品名稱">${workOptions()}</label><label>類型 <span>選填</span><input name="type" list="collection-types" maxlength="60" value="${esc(item?.type)}" placeholder="選擇或輸入類型"><datalist id="collection-types">${collectionTypes(state).map(t=>`<option value="${esc(t)}"></option>`).join('')}</datalist></label></div><div class="item-photo-field"><label class="item-photo-upload" for="item-photo-file"><span id="item-photo-preview">${photo?`<img src="${esc(imageSource(photo))}" alt="收藏照片預覽">`:'<span><span data-icon="plus"></span>新增照片</span>'}</span><span class="photo-upload-caption">${photo?'更換照片':'選擇照片'}</span></label><input id="item-photo-file" type="file" accept="image/jpeg,image/png,image/webp" hidden><div><small>JPG、PNG、WebP，原檔上限 12 MB，儲存前會壓縮。</small><button type="button" id="remove-item-photo" class="text-button" ${photo?'':'hidden'}>移除照片</button><span id="photo-upload-status" role="status"></span></div></div>${tagEditorMarkup()}<label>公開收藏故事 <span>選填，造訪者可見</span><textarea name="publicStory" maxlength="1000" rows="2" placeholder="分享這件收藏的故事">${esc(item?.publicStory)}</textarea></label><details class="item-secondary"><summary>其他資訊（選填）</summary><div class="form-row"><label>購入金額（NT$）<input name="amount" type="number" min="0" max="999999999" step="0.01" value="${esc(item?.amount)}" placeholder="輸入金額"></label><label>收藏日期<input type="date" name="date" value="${esc(item?.date)}"></label></div><label>私人備註<textarea name="note" rows="3" maxlength="1000" placeholder="輸入備註">${esc(item?.note)}</textarea></label></details>`,async fd=>{
   const name=fd.get('name').trim(),workNameValue=fd.get('workName').trim();if(!name||!workNameValue)throw Error('請輸入收藏名稱與作品。');if(!item&&state.items.length>=500)throw Error('目前最多支援 500 件收藏。');
   await pending;if(!active)return;const tags=tagEditor.value();
   const amount=fd.get('amount').trim()===''?null:Number(fd.get('amount'));
   if(amount!==null&&(!Number.isFinite(amount)||amount<0||amount>999999999))throw Error('請輸入有效的購入金額。');
-  if(commit(s=>{
+  if(await commit(s=>{
    const work=findOrCreateWork(s,workNameValue),type=fd.get('type').trim(),values={name,workId:work.id,type,date:fd.get('date'),note:fd.get('note').trim(),photo,amount,tags,publicStory:fd.get('publicStory').trim()};
    rememberCollectionType(s,item?.type);
    rememberCollectionType(s,type);
@@ -425,16 +448,16 @@ function itemEditor(id){
   },item?'收藏已更新。':'收藏已新增。'))editor.close();
  },deletion);
  tagEditor=bindTagEditor(form,item?.tags||[]);
- editor.addEventListener('close',()=>{active=false;},{once:true});
+ editor.addEventListener('close',()=>{active=false;discardDraft(photo);},{once:true});
  const fileInput=document.querySelector('#item-photo-file'),preview=document.querySelector('#item-photo-preview'),remove=document.querySelector('#remove-item-photo'),status=document.querySelector('#photo-upload-status');
- const paintPhoto=()=>{preview.innerHTML=photo?`<img src="${esc(photo)}" alt="收藏照片預覽">`:'<span><span data-icon="plus"></span>新增照片</span>';remove.hidden=!photo;form.querySelector('.photo-upload-caption').textContent=photo?'更換照片':'選擇照片';hydrateIcons(form);};
- fileInput.onchange=()=>{const file=fileInput.files[0];if(!file)return;const token=++uploadId;status.textContent='正在處理照片…';document.querySelector('#form-error').textContent='';pending=compressPhoto(file).then(result=>{if(!active||token!==uploadId)return;photo=result.src;paintPhoto();status.textContent='照片已載入，儲存後生效。';}).catch(error=>{if(!active||token!==uploadId)return;status.textContent='';document.querySelector('#form-error').textContent=error.message;throw error;});pending.catch(()=>{});};
- remove.onclick=()=>{uploadId++;pending=Promise.resolve();photo='';fileInput.value='';status.textContent='';document.querySelector('#form-error').textContent='';paintPhoto();};
+ const paintPhoto=()=>{preview.innerHTML=photo?`<img src="${esc(imageSource(photo))}" alt="收藏照片預覽">`:'<span><span data-icon="plus"></span>新增照片</span>';remove.hidden=!photo;form.querySelector('.photo-upload-caption').textContent=photo?'更換照片':'選擇照片';hydrateIcons(form);};
+ fileInput.onchange=()=>{const file=fileInput.files[0];if(!file)return;const token=++uploadId;status.textContent='正在處理照片…';document.querySelector('#form-error').textContent='';pending=compressPhoto(file).then(result=>{if(!active||token!==uploadId){discardDraft(result.src);return;}discardDraft(photo);photo=result.src;paintPhoto();status.textContent='照片已載入，儲存後生效。';}).catch(error=>{if(!active||token!==uploadId)return;status.textContent='';document.querySelector('#form-error').textContent=error.message;throw error;});pending.catch(()=>{});};
+ remove.onclick=()=>{uploadId++;pending=Promise.resolve();discardDraft(photo);photo='';fileInput.value='';status.textContent='';document.querySelector('#form-error').textContent='';paintPhoto();};
 }
 function confirmDelete(title,copy,action,label='確認刪除'){
  const d=document.querySelector('#confirm-dialog'),confirm=document.querySelector('#confirm-yes');
  document.querySelector('#confirm-title').textContent=title;document.querySelector('#confirm-copy').textContent=copy;
- confirm.textContent=label;confirm.onclick=()=>{action();d.close();};d.showModal();
+ confirm.textContent=label;confirm.onclick=()=>{d.close();action();};d.showModal();
 }
 form.addEventListener('submit',async e=>{e.preventDefault();const b=form.querySelector('[type=submit]');b.disabled=true;try{await submitEditor(new FormData(form));}catch(e){document.querySelector('#form-error').textContent=e.message;}finally{b.disabled=false;}});
 document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>editor.close());
@@ -449,13 +472,16 @@ document.querySelector('[data-guide-backup]').onclick=openBackup;
 document.querySelector('[data-backup-close]').onclick=()=>backupDialog.close();
 
 function applyRestoredData(persist,message,{social=false}={}){
- try{state=persist();}catch(error){toast(error.message);return;}
- roomUndo.clear();
- if(social)Object.assign(ui.explore,{search:'',selectedWork:'',recent:loadRecentSearches()});
- Object.assign(ui.filters,{search:'',work:'',type:''});
- ui.backgroundDrafts={};ui.backgroundDraft=null;ui.draftPlanetId=null;ui.editorPositions={};
- ui.panel=null;ui.roomMode='admire';ui.selectedObject=null;ui.inspectorMode=null;ui.cabinetId=null;ui.cabinetView=null;
- backupDialog.close();guide.close();location.hash='';render();toast(message);
+ return queueSave(async ()=>{
+  try{state=await persist();}catch(error){toast(error.message);return;}
+  roomUndo.clear();
+  cleanImageCache();
+  if(social)Object.assign(ui.explore,{search:'',selectedWork:'',recent:loadRecentSearches()});
+  Object.assign(ui.filters,{search:'',work:'',type:''});
+  ui.backgroundDrafts={};ui.backgroundDraft=null;ui.draftPlanetId=null;ui.editorPositions={};
+  ui.panel=null;ui.roomMode='admire';ui.selectedObject=null;ui.inspectorMode=null;ui.cabinetId=null;ui.cabinetView=null;
+  backupDialog.close();guide.close();location.hash='';render();toast(message);
+ });
 }
 async function confirmDisplayRestore(button){
  button.disabled=true;
@@ -467,14 +493,14 @@ async function confirmDisplayRestore(button){
  }catch(error){toast(error.message);}
  finally{button.disabled=false;}
 }
-app.addEventListener('click',e=>{
+app.addEventListener('click',async e=>{
  const b=e.target.closest('[data-action]');if(!b||ui.suppressObjectClick||e.target.closest('[data-transform]'))return;
  if(isVisitPath(location.hash)&&!['open-cabinet','detail','detail-back','close-panel','info','display-view','message-board','toggle-universe-bookmark','toggle-starlight'].includes(b.dataset.action))return;
  switch(b.dataset.action){
  case 'saved-universes':try{if(draw){cancelDraw();render();}openSavedUniverses(syncExplorationState);}catch(error){toast(error.message);}break;
  case 'toggle-universe-bookmark':{const visit=visitRoute(location.hash);if(!visit||visit.user.id!==b.dataset.universeId)break;try{toggleSavedUniverse(visit.user.id);syncUniverseBookmark();}catch(error){toast(error.message);}break;}
  case 'toggle-starlight':{const visit=visitRoute(location.hash),p=current();if(!visit||!p||b.dataset.universeId!==visit.user.id||b.dataset.planetId!==p.id)break;try{toggleStarlight(visit.user.id,p.id);syncStarlight(true);}catch(error){toast(error.message);}break;}
- case 'message-board':{const visit=visitRoute(location.hash);try{openMessageBoard({universeId:visit?.user.id,universeName:profileOf(visit?.user.data||state).universeName,profile:profileOf(state),ownData:state});}catch(error){toast(error.message);}break;}
+ case 'message-board':{const visit=visitRoute(location.hash);try{await openMessageBoard({universeId:visit?.user.id,universeName:profileOf(visit?.user.data||state).universeName,profile:profileOf(state),ownData:state});}catch(error){toast(error.message);}break;}
  case 'edit-profile':editProfile();break;
  case 'explore-mode':if(['draw','people','works'].includes(b.dataset.view)){cancelDraw();ui.explore.view=b.dataset.view;render();if(e.detail===0)app.querySelector(`[data-action="explore-mode"][data-view="${ui.explore.view}"]`)?.focus({preventScroll:true});}break;
  case 'select-explore-work':selectExploreWork(b.dataset.work);break;
@@ -489,7 +515,7 @@ app.addEventListener('click',e=>{
  case 'material-tab':if(['furniture','decor','display','items'].includes(b.dataset.tab)){ui.materialTab=b.dataset.tab;ui.selectedObject=null;ui.inspectorMode=null;render();}break;
  case 'space-background':editSpaceBackground();break;
  case 'cancel-background':delete ui.backgroundDrafts[current()?.id];ui.backgroundDraft=null;ui.inspectorMode=null;render();break;
- case 'save-background':{const p=current(),draft=ui.backgroundDraft;if(!p||!draft||ui.roomMode!=='arrange')break;delete ui.backgroundDrafts[p.id];ui.backgroundDraft=null;ui.inspectorMode=null;if(!saveRoom(p,r=>Object.assign(r,draft),'房間配色已儲存。')){ui.backgroundDraft=draft;ui.backgroundDrafts[p.id]=draft;ui.inspectorMode='background';render();}break;}
+ case 'save-background':{const p=current(),draft=ui.backgroundDraft;if(!p||!draft||ui.roomMode!=='arrange')break;delete ui.backgroundDrafts[p.id];ui.backgroundDraft=null;ui.inspectorMode=null;if(!await saveRoom(p,r=>Object.assign(r,draft),'房間配色已儲存。')){ui.backgroundDraft=draft;ui.backgroundDrafts[p.id]=draft;ui.inspectorMode='background';render();}break;}
  case 'background-theme':previewBackground({dataset:{backgroundProp:'backgroundTheme'},value:b.dataset.theme});break;
  case 'add-picture':addSpaceObject('frame',{frameStyle:b.dataset.frameStyle,fit:'contain'});break;
  case 'add-object':addSpaceObject(b.dataset.kind,{variant:b.dataset.variant});break;
@@ -530,7 +556,7 @@ app.addEventListener('keydown',e=>{
  if(['Enter',' '].includes(e.key)&&e.target.matches('[role=button][data-action]')){e.preventDefault();e.target.click();}
 });
 const nudgeDirections=new Map([['ArrowLeft',[-1,0]],['ArrowRight',[1,0]],['ArrowUp',[0,-1]],['ArrowDown',[0,1]]]);
-window.addEventListener('keydown',e=>{
+window.addEventListener('keydown',async e=>{
  if(ui.roomMode!=='arrange'||isVisitPath(location.hash)||e.defaultPrevented||e.isComposing||e.altKey)return;
  const target=e.target;
  if(document.querySelector('dialog[open]')||target.isContentEditable||target.closest?.('form,input,textarea,select,[role="textbox"],[role="combobox"],[role="slider"]'))return;
@@ -547,11 +573,11 @@ window.addEventListener('keydown',e=>{
  const direction=nudgeDirections.get(e.key);if(!direction)return;
  const p=current(),focused=target.closest?.('[data-object-id]'),id=ui.selectedObject||focused?.dataset.objectId;
  const source=p?.room.objects.find(o=>o.id===id);if(!source)return;
- const o=constrainObject(source),step=e.shiftKey?3:1;
+ const step=e.shiftKey?3:1;
  const [dx,dy]=direction;
  e.preventDefault();
  if(ui.selectedObject!==id)selectObject(id);
- finishTransform(p.id,id,{x:o.x+dx*step,y:o.y+dy*step});
+ await finishTransform(p.id,id,target=>({x:target.x+dx*step,y:target.y+dy*step}));
  if(focused&&!focused.isConnected)app.querySelector(`[data-object-id="${CSS.escape(id)}"]`)?.focus({preventScroll:true});
 });
 app.addEventListener('change',e=>{
@@ -564,10 +590,11 @@ app.addEventListener('change',e=>{
  if(!e.target.dataset.filter)return;ui.filters[e.target.dataset.filter]=e.target.value;render();
 });
 
-document.querySelector('#export-btn').onclick=()=>{
+document.querySelector('#export-btn').onclick=async ()=>{
  try{
   const full=document.querySelector('#backup-type').value==='full';
-  const blob=new Blob([JSON.stringify(createBackup(state,full),null,2)],{type:'application/json'});
+  const backup=await queueSave(()=>createBackup(state,full));
+  const blob=new Blob([JSON.stringify(backup,null,2)],{type:'application/json'});
   const url=URL.createObjectURL(blob),link=document.createElement('a');
   link.href=url;link.download=`starlink-${full?'full':'personal'}-${new Date().toISOString().slice(0,10)}.json`;
   link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
@@ -577,7 +604,6 @@ document.querySelector('#export-btn').onclick=()=>{
 document.querySelector('#import-file').onchange=async e=>{
  const file=e.target.files[0];if(!file)return;
  try{
-  if(file.size>24*1024*1024)throw Error('備份檔案超過 24 MB，請確認檔案來源。');
   const backup=parseBackup(JSON.parse(await file.text()));
   if(isVisitPath(location.hash))return;
   const title=backup.social?'還原完整資料備份？':'還原個人宇宙備份？';

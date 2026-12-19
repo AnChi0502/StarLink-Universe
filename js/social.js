@@ -1,3 +1,4 @@
+import {imageSource} from './images.js';
 import {planetArt} from './planet-art.js';
 import {createRoom,makeObject,CABINET_PRESETS} from './room.js';
 import {constrainObject} from './room-geometry.js';
@@ -8,7 +9,7 @@ import {icon} from './icons.js';
 const e=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 export const DEFAULT_PROFILE={avatar:'',nickname:'收藏者',universeName:'我的平行宇宙',bio:'',interests:[],favoriteCharacters:''};
 export const profileOf=data=>({...DEFAULT_PROFILE,...data.profile});
-export function avatarMarkup(profile){return profile.avatar?`<img src="${e(profile.avatar)}" alt="${e(profile.nickname)}的頭像">`:`<svg viewBox="0 0 100 100" aria-hidden="true"><circle cx="50" cy="50" r="47" fill="${e(profile.accent||'#b79ac8')}"/><path d="m50 21 8 19 21 2-16 14 5 21-18-11-18 11 5-21-16-14 21-2Z" fill="#fff1ce"/><circle cx="76" cy="24" r="4" fill="#fff9fb" opacity=".8"/></svg>`;}
+export function avatarMarkup(profile){const src=imageSource(profile.avatar);return src?`<img src="${e(src)}" alt="${e(profile.nickname)}的頭像">`:`<svg viewBox="0 0 100 100" aria-hidden="true"><circle cx="50" cy="50" r="47" fill="${e(profile.accent||'#b79ac8')}"/><path d="m50 21 8 19 21 2-16 14 5 21-18-11-18 11 5-21-16-14 21-2Z" fill="#fff1ce"/><circle cx="76" cy="24" r="4" fill="#fff9fb" opacity=".8"/></svg>`;}
 const DEMO_ROOMS={
  wood:{
   wallStyle:'panel',floorStyle:'planks',scenery:'day',

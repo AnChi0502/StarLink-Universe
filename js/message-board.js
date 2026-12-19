@@ -1,14 +1,14 @@
 import {icon} from './icons.js';
 import {avatarMarkup,DEMO_USERS,demoWorkName,publicItems} from './social.js';
 import {DEMO_MESSAGES,DEMO_MESSAGE_VERSION} from './demo-community.js';
+import {BOARD_PREFIX,boardImageFields,isImageReference,loadImages,persistImages} from './images.js';
 
 export const IDENTITY_KEY='starlink-message-author-v1';
-export const BOARD_PREFIX='starlink-universe-messages-v1:';
 export const isMessageIdentity=id=>typeof id==='string'&&/^[a-f0-9-]{36}$/i.test(id);
 const e=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const safeProfile=profile=>({
  nickname:String(profile?.nickname||'收藏者').slice(0,40),
- avatar:typeof profile?.avatar==='string'&&/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(profile.avatar)?profile.avatar:'',
+ avatar:isImageReference(profile?.avatar)?profile.avatar:'',
  accent:typeof profile?.accent==='string'&&/^#[0-9a-f]{6}$/i.test(profile.accent)?profile.accent:undefined
 });
 let dialog,active;
@@ -18,19 +18,22 @@ function localIdentity(){
  if(saved){if(!isMessageIdentity(saved))throw Error('無法讀取留言者身分，原始資料已保留。');return saved;}
  const id=crypto.randomUUID();localStorage.setItem(IDENTITY_KEY,id);return id;
 }
-function readBoard(){
- const raw=localStorage.getItem(BOARD_PREFIX+active.universeId);
- if(raw===null)return {version:1,authors:{},messages:[]};
+function readBoard(boardKey){
+ const raw=localStorage.getItem(boardKey);
+ if(raw===null)return {raw,board:{version:1,authors:{},messages:[]}};
  let board;try{board=JSON.parse(raw);}catch{throw Error('無法讀取留言板，原始資料已保留。');}
- return validateMessageBoard(board);
+ return {raw,board:validateMessageBoard(board)};
 }
 export function validateMessageBoard(board){
  if(!board||board.version!==1||!board.authors||typeof board.authors!=='object'||Array.isArray(board.authors)||!Array.isArray(board.messages)||board.messages.some(m=>!m||typeof m.id!=='string'||typeof m.authorId!=='string'||typeof m.content!=='string'||!m.content.trim()||m.content.length>1000||typeof m.date!=='string'||!Number.isFinite(Date.parse(m.date))))throw Error('留言板資料格式不正確，原始資料已保留。');
  return board;
 }
-function saveBoard(board){
- try{localStorage.setItem(BOARD_PREFIX+active.universeId,JSON.stringify(board));}
- catch{throw Error('留言儲存失敗，請檢查瀏覽器儲存空間或設定。');}
+async function saveBoard(board,key,raw){
+ await persistImages(boardImageFields(board),()=>{
+  if(localStorage.getItem(key)!==raw)throw Error('留言板已在其他分頁更新，請再試一次。');
+  try{localStorage.setItem(key,JSON.stringify(board));}
+  catch{throw Error('留言儲存失敗，請檢查瀏覽器儲存空間或設定。');}
+ });
 }
 const demoUsersById=new Map(DEMO_USERS.map(user=>[user.id,user]));
 const collectibleReferences=new Map([
@@ -94,9 +97,7 @@ function updateDemoMessages(board,ownData){
   })
   :[...[...demos.values()].map(demo=>update(demo)),...board.messages].sort((a,b)=>Date.parse(a.date)-Date.parse(b.date));
  if(!changed)return board;
- const updated={...board,authors,messages,demoInitialized:true,demoVersion:DEMO_MESSAGE_VERSION};
- saveBoard(updated);
- return updated;
+ return {...board,authors,messages,demoInitialized:true,demoVersion:DEMO_MESSAGE_VERSION};
 }
 const canDelete=message=>active.universeId===active.authorId||message.authorId===active.authorId;
 function feedback(message,error=true){const status=dialog.querySelector('[data-board-error]');status.textContent=message;status.classList.toggle('is-error',!!message&&error);}
@@ -113,43 +114,62 @@ function createDialog(){
  dialog.innerHTML=`<div class="scene-panel-heading"><div><h2 id="message-board-title">宇宙留言板</h2><p class="board-universe-name"></p></div><button type="button" class="panel-close" data-board-close aria-label="關閉留言板">${icon('x')}</button></div><div data-board-messages class="board-messages" role="region" aria-label="留言列表" tabindex="0"></div><form class="board-form"><label for="universe-message">留下留言</label><textarea id="universe-message" name="message" rows="3" maxlength="1000" required placeholder="寫下想分享的話"></textarea><p data-board-error class="form-error" role="status" aria-live="polite"></p><div class="dialog-actions"><button type="submit" class="button primary">送出留言${icon('right')}</button></div></form>`;
  document.body.append(dialog);
  dialog.querySelector('[data-board-close]').addEventListener('click',()=>dialog.close());
- dialog.querySelector('form').addEventListener('submit',event=>{
+ dialog.querySelector('form').addEventListener('submit',async event=>{
   event.preventDefault();feedback('');
   const input=dialog.querySelector('textarea'),content=input.value.trim();
   if(!content){feedback('請輸入留言內容。');input.focus();return;}
   if(content.length>1000){feedback('留言請控制在 1000 字以內。');return;}
+  const session=active,key=BOARD_PREFIX+session.universeId,button=event.currentTarget.querySelector('[type=submit]');
+  if(button.disabled)return;
+  button.disabled=true;
   try{
-   const board=readBoard();board.authors[active.authorId]=active.profile;
-   board.messages.push({id:crypto.randomUUID(),authorId:active.authorId,content,date:new Date().toISOString()});
-   saveBoard(board);renderMessages(board);input.value='';feedback('留言已送出。',false);input.focus();
-  }catch(error){feedback(error.message||'無法儲存留言，請檢查瀏覽器儲存設定。');}
+   const {raw,board}=readBoard(key);
+   await loadImages(boardImageFields(board));
+   board.authors[session.authorId]={...session.profile};
+   board.messages.push({id:crypto.randomUUID(),authorId:session.authorId,content,date:new Date().toISOString()});
+   await saveBoard(board,key,raw);
+   if(active!==session||!dialog.open)return;
+   renderMessages(board);if(input.value.trim()===content)input.value='';feedback('留言已送出。',false);input.focus();
+  }catch(error){if(active===session)feedback(error.message||'無法儲存留言，請檢查瀏覽器儲存設定。');}
+  finally{button.disabled=false;}
  });
- dialog.addEventListener('click',event=>{
+ dialog.addEventListener('click',async event=>{
   const button=event.target.closest('[data-board-delete]');if(!button)return;
+  const session=active,key=BOARD_PREFIX+session.universeId;
   feedback('');
   try{
-   const board=readBoard(),message=board.messages.find(m=>m.id===button.dataset.boardDelete);
+   const {raw,board}=readBoard(key),message=board.messages.find(m=>m.id===button.dataset.boardDelete);
    if(!message||!canDelete(message)){feedback('無法刪除這則留言。');return;}
-   board.messages=board.messages.filter(m=>m!==message);saveBoard(board);renderMessages(board);feedback('留言已刪除。',false);
+   board.messages=board.messages.filter(m=>m!==message);
+   if(!board.messages.some(m=>m.authorId===message.authorId))delete board.authors[message.authorId];
+   await loadImages(boardImageFields(board));
+   await saveBoard(board,key,raw);
+   if(active!==session||!dialog.open)return;
+   renderMessages(board);feedback('留言已刪除。',false);
    dialog.querySelector('textarea').focus();
-  }catch(error){feedback(error.message||'無法刪除留言。');}
+  }catch(error){if(active===session)feedback(error.message||'無法刪除留言。');}
  });
 }
-export function openMessageBoard({universeId,universeName,profile,ownData}){
+export async function openMessageBoard({universeId,universeName,profile,ownData}){
  let authorId;try{authorId=localIdentity();}catch{throw Error('無法存取本機留言身分，請檢查瀏覽器儲存設定。');}
  if(!dialog)createDialog();
- active={authorId,universeId:universeId||authorId,profile:safeProfile(profile)};
+ const session=active={authorId,universeId:universeId||authorId,profile:safeProfile(profile)};
+ const key=BOARD_PREFIX+session.universeId,submit=dialog.querySelector('[type=submit]');
  dialog.querySelector('.board-universe-name').textContent=universeName;
- dialog.querySelector('textarea').value='';feedback('');
+ dialog.querySelector('textarea').value='';dialog.querySelector('[data-board-messages]').textContent='';feedback('');
+ submit.disabled=true;
+ if(!dialog.open)dialog.showModal();
  let board;
  try{
-  board=readBoard();
-  board=updateDemoMessages(board,ownData);
-  renderMessages(board);
+  const snapshot=readBoard(key);
+  board=snapshot.board;
+  await loadImages(boardImageFields(board));
+  if(active!==session||!dialog.open)return;
+  const updated=updateDemoMessages(board,ownData);
+  if(updated!==board)await saveBoard(updated,key,snapshot.raw);
+  if(active===session&&dialog.open)renderMessages(updated);
  }catch(error){
-  if(board)renderMessages(board);else dialog.querySelector('[data-board-messages]').textContent='';
-  feedback(error.message);
- }
- if(!dialog.open)dialog.showModal();
+  if(active===session&&dialog.open){if(board)renderMessages(board);feedback(error.message);}
+ }finally{if(active===session)submit.disabled=false;}
 }
 export function closeMessageBoard(){if(dialog?.open)dialog.close();}

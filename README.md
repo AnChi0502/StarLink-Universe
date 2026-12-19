@@ -24,13 +24,13 @@ StarLink 是以收藏與個人布置為主的純前端原型。一個人是一�
 
 「還原展示宇宙」會以預設展示資料取代個人宇宙，保留社群紀錄。「重設個人宇宙」會清除個人與社群資料，重新整理後仍會維持空白。
 
-照片接受 JPEG、PNG、WebP，原檔上限 12 MB。上傳時會縮至最長邊 960 px 以內並壓縮。個人宇宙最多支援 100 顆星球、500 件收藏，每個房間最多可放置 200 個物件，整體資料仍受瀏覽器儲存空間限制。
+照片接受 JPEG、PNG、WebP，原檔上限 12 MB。上傳時會等比例縮至最長邊 1440 px 以內並壓縮，保留透明背景。圖片以 Blob 存在 IndexedDB，localStorage 保存文字、設定與圖片 ID。JSON 備份仍包含圖片。個人宇宙最多支援 100 顆星球、500 件收藏，每個房間最多可放置 200 個物件，整體資料仍受瀏覽器儲存空間限制。
 
 ## 主要檔案
 
 - `index.html`、`styles.css`、`scenes.css` 提供頁面骨架、網站使用說明及樣式。
 - `js/app.js`、`js/scenes.js`、`js/room.js` 處理路由、場景、收藏與房間編輯。
-- `js/store.js` 處理本機儲存、資料遷移與驗證及圖片壓縮。
+- `js/store.js` 處理個人宇宙儲存、資料遷移與驗證。`js/images.js` 處理圖片壓縮與 IndexedDB 儲存。
 - `js/social.js`、`js/message-board.js`、`js/universe-bookmarks.js`、`js/starlight.js` 提供探索與本機社群互動。
 - `js/demo-community.js` 提供示範收藏者、作品別名、房間收藏與留言資料。
 - `data/display-universe.json` 提供首次載入與還原使用的展示宇宙。
